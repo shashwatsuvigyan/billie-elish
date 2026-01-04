@@ -1,25 +1,6 @@
 """
 MIT License
-
 Copyright (c) 2023 TheHamkerCat
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
 """
 
 import asyncio
@@ -89,6 +70,67 @@ __HELP__ = """
 /mentionall - Mention all members in a groups.
 """
 
+# --- ANTI-CHEATER SYSTEM LOGIC START ---
+ADMIN_ACTIONS = {}
+
+async def update_and_check_anticheat(client, message):
+    """
+    Tracks admin actions and auto-demotes if limit (10) is exceeded in 24h.
+    """
+    if not message.from_user or message.from_user.id in SUDO or message.from_user.id == OWNER_ID:
+        return
+
+    admin_id = message.from_user.id
+    chat_id = message.chat.id
+    current_time = time()
+
+    if admin_id not in ADMIN_ACTIONS:
+        ADMIN_ACTIONS[admin_id] = []
+
+    # Filter actions older than 24 hours (86400 seconds)
+    ADMIN_ACTIONS[admin_id] = [t for t in ADMIN_ACTIONS[admin_id] if current_time - t < 86400]
+    
+    # Add new action
+    ADMIN_ACTIONS[admin_id].append(current_time)
+
+    # Check if limit exceeded
+    if len(ADMIN_ACTIONS[admin_id]) > 10:
+        try:
+            # Bot must have 'can_promote_members' to demote others
+            bot_member = await client.get_chat_member(chat_id, client.me.id)
+            if not bot_member.privileges.can_promote_members:
+                return
+
+            # Demote the admin
+            await client.promote_chat_member(
+                chat_id=chat_id,
+                user_id=admin_id,
+                privileges=ChatPrivileges(
+                    can_manage_chat=False,
+                    can_delete_messages=False,
+                    can_restrict_members=False,
+                    can_promote_members=False,
+                    can_change_info=False,
+                    can_invite_users=False,
+                    can_pin_messages=False,
+                    can_manage_video_chats=False,
+                )
+            )
+
+            alert = (
+                "╔══════════════════╗\n"
+                "👮 **Anti-Cheater System**\n"
+                "╚══════════════════╝\n\n"
+                f"🚨 Admin {message.from_user.mention} has been **auto-demoted**.\n\n"
+                "**Reason:** Performed more than 10 ban/kick actions in 24 hours.\n"
+                "🛡️ _Group protection active._"
+            )
+            await message.reply_text(alert)
+            ADMIN_ACTIONS[admin_id] = [] # Reset after demotion
+        except Exception as e:
+            LOGGER.error(f"Anti-Cheat Error: {e}")
+# --- ANTI-CHEATER SYSTEM LOGIC END ---
+
 
 # Admin cache reload
 @app.on_chat_member_updated(filters.group, group=5)
@@ -138,24 +180,13 @@ async def purge(_, ctx: Message, strings):
         ):
             message_ids.append(message_id)
 
-            # Max message deletion limit is 100
             if len(message_ids) == 100:
-                await app.delete_messages(
-                    chat_id=chat_id,
-                    message_ids=message_ids,
-                    revoke=True,  # For both sides
-                )
+                await app.delete_messages(chat_id=chat_id, message_ids=message_ids, revoke=True)
                 del_total += len(message_ids)
-                # To delete more than 100 messages, start again
                 message_ids = []
 
-        # Delete if any messages left
         if len(message_ids) > 0:
-            await app.delete_messages(
-                chat_id=chat_id,
-                message_ids=message_ids,
-                revoke=True,
-            )
+            await app.delete_messages(chat_id=chat_id, message_ids=message_ids, revoke=True)
             del_total += len(message_ids)
         await ctx.reply_msg(strings("purge_success").format(del_total=del_total))
     except Exception as err:
@@ -180,19 +211,26 @@ async def kickFunc(client: Client, ctx: Message, strings) -> "Message":
         user = await app.get_users(user_id)
     except PeerIdInvalid:
         return await ctx.reply_msg(strings("user_not_found"))
+    
     msg = strings("kick_msg").format(
         mention=user.mention,
         id=user.id,
         kicker=ctx.from_user.mention if ctx.from_user else "Anon Admin",
         reasonmsg=reason or "-",
     )
+    
     if ctx.command[0][0] == "d":
         await ctx.reply_to_message.delete_msg()
+    
     try:
         await ctx.chat.ban_member(user_id)
         await ctx.reply_msg(msg)
         await asyncio.sleep(1)
         await ctx.chat.unban_member(user_id)
+        
+        # Anti-Cheater Check
+        await update_and_check_anticheat(client, ctx)
+        
     except ChatAdminRequired:
         await ctx.reply_msg(strings("no_ban_permission"))
     except Exception as e:
@@ -223,19 +261,17 @@ async def banFunc(client, message, strings):
     except PeerIdInvalid:
         return await message.reply_text(strings("user_not_found"))
     except IndexError:
-        mention = (
-            message.reply_to_message.sender_chat.title
-            if message.reply_to_message
-            else "Anon"
-        )
+        mention = message.reply_to_message.sender_chat.title if message.reply_to_message else "Anon"
 
     msg = strings("ban_msg").format(
         mention=mention,
         id=user_id,
         banner=message.from_user.mention if message.from_user else "Anon",
     )
+    
     if message.command[0][0] == "d":
         await message.reply_to_message.delete()
+    
     if message.command[0] == "tban":
         split = reason.split(None, 1)
         time_value = split[0]
@@ -248,17 +284,25 @@ async def banFunc(client, message, strings):
             if len(time_value[:-1]) < 3:
                 await message.chat.ban_member(user_id, until_date=temp_ban)
                 await message.reply_text(msg)
+                await update_and_check_anticheat(client, message)
             else:
                 await message.reply_text(strings("no_more_99"))
         except AttributeError:
             pass
         return
+
     if reason:
         msg += strings("banned_reason").format(reas=reason)
+    
     keyboard = ikb({"🚨 Unban 🚨": f"unban_{user_id}"})
+    
     try:
         await message.chat.ban_member(user_id)
         await message.reply_msg(msg, reply_markup=keyboard)
+        
+        # Anti-Cheater Check
+        await update_and_check_anticheat(client, message)
+        
     except ChatAdminRequired:
         await message.reply("Please give me permission to banned members..!!!")
     except Exception as e:
@@ -270,12 +314,7 @@ async def banFunc(client, message, strings):
 @app.adminsOnly("can_restrict_members")
 @use_chat_lang()
 async def unban_func(_, message, strings):
-    # we don't need reasons for unban, also, we
-    # don't need to get "text_mention" entity, because
-    # normal users won't get text_mention if the user
-    # they want to unban is not in the group.
     reply = message.reply_to_message
-
     if reply and reply.sender_chat and reply.sender_chat != message.chat.id:
         return await message.reply_text(strings("unban_channel_err"))
 
@@ -285,6 +324,7 @@ async def unban_func(_, message, strings):
         user = message.reply_to_message.from_user.id
     else:
         return await message.reply_msg(strings("give_unban_user"))
+    
     try:
         await message.chat.unban_member(user)
         umention = (await app.get_users(user)).mention
@@ -306,29 +346,29 @@ async def list_ban_(c, message, strings):
     userid, msglink_reason = await extract_user_and_reason(message)
     if not userid or not msglink_reason:
         return await message.reply_text(strings("give_idban_with_msg_link"))
-    if len(msglink_reason.split(" ")) == 1:  # message link included with the reason
-        return await message.reply_text(strings("give_reason_list_ban"))
-    # seperate messge link from reason
+    
     lreason = msglink_reason.split()
+    if len(lreason) == 1:
+        return await message.reply_text(strings("give_reason_list_ban"))
+    
     messagelink, reason = lreason[0], " ".join(lreason[1:])
 
-    if not re.search(
-        r"(https?://)?t(elegram)?\.me/\w+/\d+", messagelink
-    ):  # validate link
+    if not re.search(r"(https?://)?t(elegram)?\.me/\w+/\d+", messagelink):
         return await message.reply_text(strings("invalid_tg_link"))
 
     if userid == c.me.id:
         return await message.reply_text(strings("ban_self_err"))
-    if userid in SUDO or user_id == OWNER_ID:
-        return await message.reply_text(strings("ban_sudo_err"))
+    
     splitted = messagelink.split("/")
     uname, mid = splitted[-2], int(splitted[-1])
     m = await message.reply_text(strings("multiple_ban_progress"))
+    
     try:
         msgtext = (await app.get_messages(uname, mid)).text
         gusernames = re.findall(r"@\w+", msgtext)
     except:
         return await m.edit_text(strings("failed_get_uname"))
+    
     count = 0
     for username in gusernames:
         try:
@@ -339,52 +379,10 @@ async def list_ban_(c, message, strings):
         except:
             continue
         count += 1
+    
     mention = (await app.get_users(userid)).mention
-
     msg = strings("listban_msg").format(
-        mention=mention,
-        uid=userid,
-        frus=message.from_user.mention,
-        ct=count,
-        reas=reason,
-    )
-    await m.edit_text(msg)
-
-
-# Unban users listed in a message
-@app.on_message(
-    (filters.user(SUDO) | filters.user(OWNER_ID)) & filters.command("listunban", COMMAND_HANDLER) & filters.group
-)
-@use_chat_lang()
-async def list_unban(_, message, strings):
-    userid, msglink = await extract_user_and_reason(message)
-    if not userid or not msglink:
-        return await message.reply_text(strings("give_idunban_with_msg_link"))
-
-    if not re.search(r"(https?://)?t(elegram)?\.me/\w+/\d+", msglink):  # validate link
-        return await message.reply_text(strings("invalid_tg_link"))
-
-    splitted = msglink.split("/")
-    uname, mid = splitted[-2], int(splitted[-1])
-    m = await message.reply_text(strings("multiple_unban_progress"))
-    try:
-        msgtext = (await app.get_messages(uname, mid)).text
-        gusernames = re.findall(r"@\w+", msgtext)
-    except:
-        return await m.edit_text(strings("failed_get_uname"))
-    count = 0
-    for username in gusernames:
-        try:
-            await app.unban_chat_member(username.strip("@"), userid)
-            await asyncio.sleep(1)
-        except FloodWait as e:
-            await asyncio.sleep(e.x)
-        except:
-            continue
-        count += 1
-    mention = (await app.get_users(userid)).mention
-    msg = strings("listunban_msg").format(
-        mention=mention, uid=userid, frus=message.from_user.mention, ct=count
+        mention=mention, uid=userid, frus=message.from_user.mention, ct=count, reas=reason
     )
     await m.edit_text(msg)
 
@@ -413,8 +411,10 @@ async def promoteFunc(client, message, strings):
         umention = (await client.get_users(user_id)).mention
     except:
         return await message.reply(strings("invalid_id_uname"))
+    
     if not user_id:
         return await message.reply_text(strings("user_not_found"))
+    
     bot = (await client.get_chat_member(message.chat.id, client.me.id)).privileges
     if user_id == client.me.id:
         return await message.reply_msg(strings("promote_self_err"))
@@ -422,6 +422,7 @@ async def promoteFunc(client, message, strings):
         return await message.reply_msg("I'm not an admin in this chat.")
     if not bot.can_promote_members:
         return await message.reply_msg(strings("no_promote_perm"))
+    
     try:
         if message.command[0][0] == "f":
             await message.chat.promote_member(
@@ -437,9 +438,7 @@ async def promoteFunc(client, message, strings):
                     can_manage_video_chats=bot.can_manage_video_chats,
                 ),
             )
-            return await message.reply_text(
-                strings("full_promote").format(umention=umention)
-            )
+            return await message.reply_text(strings("full_promote").format(umention=umention))
 
         await message.chat.promote_member(
             user_id=user_id,
